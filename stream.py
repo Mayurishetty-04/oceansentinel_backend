@@ -3,9 +3,13 @@ import asyncio
 import numpy as np
 import librosa
 import tensorflow as tf
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-import uvicorn
 import json
+import io
+import uvicorn
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, File, UploadFile, HTTPException
+
+# Optional: Suppress TF OneDNN warning if desired
+os.environ['TF_ENABLE_ONEDNN_OPTS'] = '0'
 
 app = FastAPI(title="BioSonar Real-Time Stream Simulation")
 
@@ -76,6 +80,36 @@ def preprocess_audio_file(file_path):
     except Exception as e:
         print(f"Error preprocessing {file_path}: {e}")
         return None
+
+def preprocess_audio_bytes(file_bytes):
+    """
+    Identical preprocessing for raw bytes uploaded via API
+    """
+    try:
+        # Load audio from bytes (16kHz)
+        audio, _ = librosa.load(io.BytesIO(file_bytes), sr=16000)
+        
+        # Trim or pad to 5 seconds (80000 samples)
+        target_length = 80000
+        if len(audio) > target_length:
+            audio = audio[:target_length]
+        else:
+            audio = np.pad(audio, (0, target_length - len(audio)), 'constant')
+            
+        # Convert to Mel Spectrogram (128 bins)
+        spec = librosa.feature.melspectrogram(y=audio, sr=16000, n_mels=128)
+        spec_db = librosa.power_to_db(spec, ref=np.max)
+        
+        # Normalize (0-1)
+        min_val = spec_db.min()
+        max_val = spec_db.max()
+        norm = (spec_db - min_val) / (max_val - min_val + 1e-6)
+        
+        # Reshape for Batch dimension
+        prep = norm[np.newaxis, ..., np.newaxis]
+        return prep
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Error processing audio data: {str(e)}")
 
 def get_audio_files(data_dir):
     """
@@ -292,6 +326,49 @@ async def root():
     </html>
     """
     return HTMLResponse(content=html_content)
+
+@app.post("/predict")
+async def predict_point(file: UploadFile = File(...)):
+    """
+    Manual prediction endpoint for one-off classification
+    """
+    if not model:
+        raise HTTPException(status_code=500, detail="Model not loaded on server.")
+        
+    allowed_extensions = {".wav", ".mp3", ".flac", ".ogg"}
+    file_ext = os.path.splitext(file.filename)[1].lower()
+    if file_ext not in allowed_extensions:
+        raise HTTPException(status_code=400, detail=f"Unsupported file type. Use: {', '.join(allowed_extensions)}")
+
+    try:
+        # Read file bytes
+        content = await file.read()
+        
+        # Preprocess
+        processed_input = preprocess_audio_bytes(content)
+        
+        if processed_input is not None:
+            # Predict
+            prediction = model.predict(processed_input, verbose=0)
+            class_idx = np.argmax(prediction[0])
+            confidence = float(prediction[0][class_idx])
+            predicted_class = CLASS_NAMES[class_idx]
+            
+            import random
+            zone_info = random.choice(ZONES)
+            
+            return {
+                "class": predicted_class,
+                "confidence": round(confidence, 4),
+                "alert": ALERT_MAPPING.get(predicted_class, "NORMAL"),
+                "severity": SEVERITY_MAPPING.get(predicted_class, "NORMAL"),
+                "location": zone_info["location"],
+                "coordinates": zone_info["coordinates"],
+                "zone": zone_info["zone"],
+                "source": file.filename
+            }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Prediction failed: {str(e)}")
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
